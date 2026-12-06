@@ -589,6 +589,12 @@ body.dark .planWarn{background:#3A1815;border-color:#6B2A25;color:#F5B4AD}body.d
 .perDetail .resultTop,#rvpBody .resultTop,#profitBody .resultTop{display:grid!important;grid-template-columns:1fr 1fr;gap:10px}
 .perDetail .resultTop>.metric:last-child:nth-child(odd),#rvpBody .resultTop>.metric:last-child:nth-child(odd),#profitBody .resultTop>.metric:last-child:nth-child(odd){grid-column:1/-1}
 .perDetail .metric strong,#rvpBody .metric strong,#profitBody .metric strong{font-size:18px}
+
+.syncDot i{display:block;width:12px;height:12px;border-radius:50%;background:#9AA5B5;margin:auto;box-shadow:0 0 0 3px color-mix(in srgb,#9AA5B5 25%,transparent)}
+.syncDot[data-st=ok] i{background:#1E8E3E;box-shadow:0 0 0 3px rgba(30,142,62,.22)}
+.syncDot[data-st=busy] i{background:#E0A13A;box-shadow:0 0 0 3px rgba(224,161,58,.25);animation:syncPulse 1s infinite}
+.syncDot[data-st=err] i{background:#D93025;box-shadow:0 0 0 3px rgba(217,48,37,.25)}
+@keyframes syncPulse{50%{opacity:.4}}
 @media(prefers-reduced-motion:reduce){#moreSheet,#moreScrim,#tabbar button{transition:none}}
 
 /* workflow + planning + misc polish */
@@ -872,7 +878,7 @@ body.dark .planWarn{background:#3A1815;border-color:#6B2A25;color:#F5B4AD}body.d
     <img class="brandMark" id="brandMark" src="data:image/svg+xml;utf8,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 48 48' fill='none' stroke='%230B8FB8' stroke-width='2.2'><circle cx='24' cy='24' r='14'/><circle cx='24' cy='24' r='4.5'/><path d='M24 2v6M24 40v6M2 24h6M40 24h6'/></svg>" alt="">
     <div><div class="brand" id="brandName">FlexoCalculator</div><div class="sub">Production costing for flexible packaging</div></div>
   </div>
-  <div class="hdrTools"><select class="uiLangSel" aria-label="Language"><option value="en" title="English">EN</option><option value="fr" title="Français">FR</option><option value="es" title="Español">ES</option><option value="de" title="Deutsch">DE</option></select><button class="iconbtn" id="themeBtn" aria-label="Toggle theme">☀️</button></div>
+  <div class="hdrTools"><select class="uiLangSel" aria-label="Language"><option value="en" title="English">EN</option><option value="fr" title="Français">FR</option><option value="es" title="Español">ES</option><option value="de" title="Deutsch">DE</option></select><button class="iconbtn syncDot" id="syncDot" data-st="off" aria-label="Sync status" title="Not synced yet" onclick="showPage('syncPage')"><i></i></button><button class="iconbtn" id="themeBtn" aria-label="Toggle theme">☀️</button></div>
 </header>
 <div class="calbar" aria-hidden="true"><span></span><span></span><span></span><span></span><span></span></div>
 
@@ -1606,14 +1612,94 @@ const deviceId=(()=>{
 
 const _origSetItem=localStorage.setItem.bind(localStorage);
 const _origRemoveItem=localStorage.removeItem.bind(localStorage);
+/* ---- Sync engine: every record carries a change time (_ts), deletions leave a tombstone,
+   and two copies of the data are MERGED (never one overwriting the other). ---- */
+const SYNC_META="fc__sync";
+function parseJ(v){ try{ return JSON.parse(v); }catch(e){ return undefined; } }
+function isRec(x){ return x&&typeof x==="object"&&!Array.isArray(x)&&x.id!=null; }
+function isRecArray(a){ return Array.isArray(a)&&a.length>0&&a.every(isRec); }
+function stripTs(o){ const c=Object.assign({},o); delete c._ts; return JSON.stringify(c); }
+function syncMeta(){ const m=parseJ(localStorage.getItem(SYNC_META)||"{}")||{}; m.k=m.k||{}; m.t=m.t||{}; return m; }
+function saveSyncMeta(m){ _origSetItem(SYNC_META,JSON.stringify(m)); }
+function stampWrite(key,value){
+  const now=Date.now(), m=syncMeta(), arr=parseJ(value), old=parseJ(localStorage.getItem(key)||"null");
+  const rec=Array.isArray(arr)&&arr.every(isRec)&&(arr.length>0||isRecArray(old));
+  let out=value;
+  if(rec){
+    const oldMap=new Map(); if(Array.isArray(old))old.forEach(x=>{ if(isRec(x))oldMap.set(String(x.id),x); });
+    const seen=new Set(), tomb=m.t[key]||(m.t[key]={});
+    arr.forEach(x=>{ const id=String(x.id); seen.add(id); const o=oldMap.get(id); x._ts=(o&&stripTs(o)===stripTs(x))?(o._ts||0):now; delete tomb[id]; });
+    oldMap.forEach((o,id)=>{ if(!seen.has(id))tomb[id]=now; });
+    out=JSON.stringify(arr);
+  }else if(value!==localStorage.getItem(key)){ m.k[key]={ts:now}; }
+  saveSyncMeta(m); return out;
+}
 localStorage.setItem=function(key,value){
+  value=String(value);
+  const track=!applyingRemoteState&&key&&key.startsWith("fc_")&&key!==SYNC_META;
+  if(track){ try{ value=stampWrite(key,value); }catch(e){ console.error("stamp",e); } }
   _origSetItem(key,value);
-  if(!applyingRemoteState && key && key.startsWith("fc_")) schedulePush();
+  if(track) schedulePush();
 };
 localStorage.removeItem=function(key){
+  const track=!applyingRemoteState&&key&&key.startsWith("fc_")&&key!==SYNC_META;
+  if(track){ try{
+    const m=syncMeta(), old=parseJ(localStorage.getItem(key)||"null"), now=Date.now();
+    if(isRecArray(old)){ const tomb=m.t[key]||(m.t[key]={}); old.forEach(x=>{ tomb[String(x.id)]=now; }); } else m.k[key]={ts:now,del:true};
+    saveSyncMeta(m);
+  }catch(e){ console.error("stamp",e); } }
   _origRemoveItem(key);
-  if(!applyingRemoteState && key && key.startsWith("fc_")) schedulePush();
+  if(track) schedulePush();
 };
+function sortedObj(o){ const r={}; Object.keys(o||{}).sort().forEach(k=>{ r[k]=o[k]; }); return r; }
+function canonState(st){
+  const out={};
+  Object.keys(st).sort().forEach(k=>{
+    let v=st[k];
+    if(k===SYNC_META){ const m=parseJ(v)||{}; const t={}; Object.keys(m.t||{}).sort().forEach(x=>{ t[x]=sortedObj(m.t[x]); }); v=JSON.stringify({k:sortedObj(m.k),t}); }
+    else { const a=parseJ(v); if(Array.isArray(a)&&a.length&&a.every(isRec)) v=JSON.stringify(a.slice().sort((x,y)=>String(x.id)<String(y.id)?-1:String(x.id)>String(y.id)?1:0)); }
+    out[k]=v;
+  });
+  return JSON.stringify(out);
+}
+function mergeRecords(pa,pb,tomb,preferLocal){
+  const map=new Map(), order=[];
+  const put=(x,isLocal)=>{ const id=String(x.id), cur=map.get(id);
+    if(!cur){ map.set(id,x); order.push(id); return; }
+    const tc=cur._ts||0, tx=x._ts||0;
+    if(tx>tc||(tx===tc&&!isLocal&&!preferLocal&&stripTs(cur)!==stripTs(x)))map.set(id,x); };
+  pa.forEach(x=>put(x,true)); pb.forEach(x=>put(x,false));
+  let res=order.map(id=>map.get(id)).filter(x=>!((tomb[String(x.id)]||0)>(x._ts||0)));
+  const nums=res.every(x=>typeof x.id==="number"&&isFinite(x.id));
+  if(nums&&res.length>1){ const desc=pa.length>1?pa[0].id>pa[pa.length-1].id:(pb.length>1&&pb[0].id>pb[pb.length-1].id); res.sort((a,b)=>desc?b.id-a.id:a.id-b.id); }
+  return JSON.stringify(res);
+}
+function mergeStates(L,R,preferLocal){
+  const lm=parseJ(L[SYNC_META]||"{}")||{}, rm=parseJ(R[SYNC_META]||"{}")||{}, mm={k:{},t:{}};
+  new Set([...Object.keys(lm.k||{}),...Object.keys(rm.k||{})]).forEach(k=>{ const a=(lm.k||{})[k], b=(rm.k||{})[k]; mm.k[k]=!b?a:!a?b:(a.ts>=b.ts?a:b); });
+  const cutoff=Date.now()-90*864e5;
+  new Set([...Object.keys(lm.t||{}),...Object.keys(rm.t||{})]).forEach(k=>{ const o={}; [(lm.t||{})[k],(rm.t||{})[k]].forEach(t=>{ if(t)Object.keys(t).forEach(id=>{ if(t[id]>cutoff)o[id]=Math.max(o[id]||0,t[id]); }); }); mm.t[k]=o; });
+  const out={};
+  new Set([...Object.keys(L),...Object.keys(R)]).forEach(key=>{
+    if(key===SYNC_META)return;
+    const a=L[key], b=R[key], kd=mm.k[key];
+    if(b===undefined){ if(kd&&kd.del)return; out[key]=a; return; }
+    if(a===undefined){ if(kd&&kd.del)return; out[key]=b; return; }
+    if(a===b){ out[key]=a; return; }
+    const pa=parseJ(a), pb=parseJ(b);
+    if(Array.isArray(pa)&&Array.isArray(pb)&&(isRecArray(pa)||isRecArray(pb))&&pa.every(isRec)&&pb.every(isRec)){ out[key]=mergeRecords(pa,pb,mm.t[key]||{},preferLocal); return; }
+    const ta=((lm.k||{})[key]||{}).ts||0, tb=((rm.k||{})[key]||{}).ts||0;
+    out[key]=ta>tb?a:tb>ta?b:(preferLocal?a:b);
+  });
+  out[SYNC_META]=JSON.stringify(mm);
+  return out;
+}
+/* Used by "restore backup": the restored data becomes the newest version of everything. */
+function overwriteLocalState(data){
+  Object.keys(collectAppState()).forEach(k=>{ if(k!==SYNC_META&&!(k in data))localStorage.removeItem(k); });
+  Object.entries(data).forEach(([k,v])=>{ if(k!==SYNC_META)localStorage.setItem(k,v); });
+  refreshAllFromStorage();
+}
 
 function collectAppState(){
   const state={};
@@ -1667,22 +1753,57 @@ function schedulePush(){
   pushTimer=setTimeout(pushStateNow,700);
 }
 
-function pushStateNow(){
+let lastRemoteBlob=null;
+function syncRef(){ return fbDb.collection("users").doc(fbUser.uid).collection("app").doc("state"); }
+function pushStateNow(fast){
   // Never upload before the account's cloud copy has been loaded: a new device must not overwrite saved data.
   if(!fbUser||!fbDb||!cloudReady)return;
-  const blob=JSON.stringify(collectAppState());
-  if(blob===lastPushedBlob)return;
-  lastPushedBlob=blob;
+  const localState=collectAppState(), canonLocal=canonState(localState);
+  if(canonLocal===lastPushedBlob)return;
+  lastPushedBlob=canonLocal;
   setSyncStatus("Syncing…");
-  return fbDb.collection("users").doc(fbUser.uid).collection("app").doc("state").set({
-    blob, updatedAt: firebase.firestore.FieldValue.serverTimestamp(), device: deviceId
-  }).then(()=>setSyncStatus("Synced just now"))
-    .catch(err=>{ lastPushedBlob=null; setSyncStatus("Offline: will retry automatically"); });
+  const ref=syncRef(), meta=()=>({updatedAt:firebase.firestore.FieldValue.serverTimestamp(),device:deviceId});
+  if(fast){
+    // leaving the app: one quick write, merged with the last cloud copy we saw
+    let merged=localState; try{ if(lastRemoteBlob)merged=mergeStates(localState,JSON.parse(lastRemoteBlob),true); }catch(e){}
+    return ref.set(Object.assign({blob:JSON.stringify(merged)},meta())).catch(()=>{ lastPushedBlob=null; });
+  }
+  return fbDb.runTransaction(tx=>tx.get(ref).then(snap=>{
+    let merged=localState;
+    if(snap.exists&&snap.data()&&snap.data().blob){ try{ merged=mergeStates(localState,JSON.parse(snap.data().blob),true); }catch(e){ console.error(e); } }
+    tx.set(ref,Object.assign({blob:JSON.stringify(merged)},meta()));
+    return merged;
+  })).then(merged=>{
+    lastRemoteBlob=JSON.stringify(merged);
+    // bring in what the cloud had that we did not — but only if nothing changed here in the meantime
+    if(canonState(collectAppState())===canonLocal&&canonState(merged)!==canonLocal){ applyAppState(merged); }
+    lastPushedBlob=canonState(collectAppState());
+    setSyncStatus("Synced just now");
+  }).catch(err=>{ lastPushedBlob=null; setSyncStatus("Offline: will retry automatically"); });
+}
+function handleCloudSnap(snap){
+  if(!snap.exists){ cloudReady=true; lastRemoteBlob=null; pushStateNow(); setSyncStatus("Synced just now"); return; }
+  const data=snap.data();
+  if(!data||!data.blob){ cloudReady=true; return; }
+  lastRemoteBlob=data.blob;
+  let remote; try{ remote=JSON.parse(data.blob); }catch(e){ console.error("Bad remote sync data",e); return; }
+  const local=collectAppState(), canonLocal=canonState(local);
+  cloudReady=true;
+  if(canonState(remote)===canonLocal){ lastPushedBlob=canonLocal; setSyncStatus("Synced"); return; }
+  const merged=mergeStates(local,remote,false), canonMerged=canonState(merged);
+  if(canonMerged!==canonLocal){ applyAppState(merged); setSyncStatus(data.device===deviceId?"Synced":"Updated just now from another device"); }
+  if(canonMerged!==canonState(remote)){ lastPushedBlob=null; pushStateNow(); }   // we hold something the cloud lacks: send it
+  else{ lastPushedBlob=canonState(collectAppState()); setSyncStatus("Synced"); }
+}
+function cloudPullNow(){
+  if(!fbUser||!fbDb||!navigator.onLine)return;
+  try{ syncRef().get({source:"server"}).then(handleCloudSnap).catch(()=>{}); }catch(e){}
 }
 
 function setSyncStatus(text){
   const el=$("syncStatusText");
   if(el)el.textContent=text;
+  const d=$("syncDot"); if(d){ const st=/^(Offline|Sync error)/.test(text)?"err":/^(Syncing|Connecting)/.test(text)?"busy":"ok"; d.dataset.st=st; d.title=text; }
 }
 
 function loadFirebaseConfig(){
@@ -1902,23 +2023,7 @@ function subscribeToCloud(uid){
   cloudReady=false;
   if(fbUnsub){ fbUnsub(); fbUnsub=null; }
   const ref=fbDb.collection("users").doc(uid).collection("app").doc("state");
-  fbUnsub=ref.onSnapshot(snap=>{
-    if(!snap.exists){
-      cloudReady=true;
-      pushStateNow();
-      setSyncStatus("Synced just now");
-      return;
-    }
-    const data=snap.data();
-    if(!data||!data.blob){ cloudReady=true; return; }
-    if(data.blob===lastPushedBlob){ cloudReady=true; setSyncStatus("Synced"); return; }
-    if(data.device===deviceId){ lastPushedBlob=data.blob; cloudReady=true; setSyncStatus("Synced"); return; }
-    try{
-      applyAppState(JSON.parse(data.blob));
-      lastPushedBlob=data.blob; cloudReady=true;
-      setSyncStatus("Updated just now from another device");
-    }catch(e){ console.error("Bad remote sync data",e); }
-  }, err=>setSyncStatus("Sync error: "+err.message));
+  fbUnsub=ref.onSnapshot(handleCloudSnap, err=>setSyncStatus("Sync error: "+err.message));
 }
 
 function friendlyAuthError(err){
@@ -4094,10 +4199,10 @@ $("saveCompany").onclick=saveCompanyProfile;
 $("removeCompanyLogo").onclick=removeCompanyLogo;
 $("companyLogoFile").onchange=handleCompanyLogoFile;
 // Automatic sync: save shortly after each change, retry on failure, flush when leaving/hiding the app.
-document.addEventListener("visibilitychange",()=>{ if(document.visibilityState==="hidden"){ clearTimeout(pushTimer); pushStateNow(); } });
-window.addEventListener("pagehide",()=>{ clearTimeout(pushTimer); pushStateNow(); });
-window.addEventListener("online",()=>{ lastPushedBlob=null; pushStateNow(); });
-setInterval(()=>{ if(navigator.onLine)pushStateNow(); },30000);
+document.addEventListener("visibilitychange",()=>{ if(document.visibilityState==="hidden"){ clearTimeout(pushTimer); pushStateNow(true); } else { cloudPullNow(); } });
+window.addEventListener("pagehide",()=>{ clearTimeout(pushTimer); pushStateNow(true); });
+window.addEventListener("online",()=>{ lastPushedBlob=null; pushStateNow(); cloudPullNow(); });
+setInterval(()=>{ if(navigator.onLine){ pushStateNow(); cloudPullNow(); } },30000);
 loadMaterialDensities();
 renderMaterialDatabase();
 renderInkGlueTable();
@@ -4136,7 +4241,7 @@ function restoreBackupFile(file){
     let n=0; try{ n=JSON.parse(data.fc_orders||"[]").length; }catch(e){}
     const when=obj.exportedAt?new Date(obj.exportedAt).toLocaleString():"unknown date";
     if(!confirm(`Restore this backup?\n\nCreated: ${when}\nOrders in it: ${n}\n\nThis REPLACES all the data currently in the app and in your account. Download a backup of your current data first if you are not sure.`))return;
-    applyAppState(data);
+    overwriteLocalState(data);
     savedOrders=JSON.parse(localStorage.getItem("fc_orders")||"[]");
     try{ renderOrders(); renderProductionOrderSelect(); renderProductionList(); renderReports(); }catch(e){ console.error(e); }
     lastPushedBlob=null; pushStateNow();
@@ -5084,7 +5189,7 @@ loadClientData(); renderClientDatalists();
 $("saveFirebaseConfig").onclick=saveFirebaseConfigFromInput;
 $("clearFirebaseConfig").onclick=clearFirebaseConfig;
 $("pSignIn").onclick=pSignIn; $("pSignUp").onclick=pSignUp;
-$("syncNow").onclick=()=>{ lastPushedBlob=null; pushStateNow(); };
+$("syncNow").onclick=()=>{ lastPushedBlob=null; pushStateNow(); cloudPullNow(); };
 (function(){ const iv=setInterval(()=>{ if(!cloudReady)return; clearInterval(iv); setTimeout(()=>{ try{
   if(!localStorage.getItem("fc_company")){ localStorage.setItem("fc_company",JSON.stringify({name:"H&N Packaging",address:"Cité Chaig, route de Fouka, Chaiba, W. Tipaza",phone:"+213 561 70 34 51 / +213 540 05 05 36",email:"haitham.naime@gmail.com",lang:"fr"})); applyBranding(); }
 }catch(e){} },900); },400); })();
@@ -5162,7 +5267,7 @@ function restoreSnapshot(key){
     if(!confirm(`Restore the copy of ${key}?\n\nOrders in it: ${x.orders}\n\nThis REPLACES the data currently in the app. A copy of your current data is kept first, so you can undo.`))return;
     const cur=collectAppState(); let n=0; try{ n=JSON.parse(cur.fc_orders||"[]").length; }catch(e){}
     bkPut({key:"before-restore",ts:new Date().toISOString(),orders:n,sum:bkSum(JSON.stringify(cur)),data:cur}).then(()=>{
-      applyAppState(x.data); savedOrders=JSON.parse(localStorage.getItem("fc_orders")||"[]");
+      overwriteLocalState(x.data); savedOrders=JSON.parse(localStorage.getItem("fc_orders")||"[]");
       try{ renderOrders(); renderProductionOrderSelect(); renderProductionList(); renderReports(); }catch(e){}
       try{ lastPushedBlob=null; pushStateNow(); }catch(e){}
       backupMessage(`Copy of ${key} restored (${x.orders} orders). Your previous data is kept as “before restore”.`); renderAutoBackups(); bkRenderNag();
